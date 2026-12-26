@@ -1,0 +1,2 @@
+void printHtmlDoc(String htmlDoc) {
+}
