@@ -336,9 +336,8 @@ class _PosPageState extends State<PosPage> {
                     Text(storeName,
                         style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800)),
                     const SizedBox(height: 2),
-                    Text('$storeAddr • $storePhone • عدد الأصناف: ${products.length}',
-                        style: const TextStyle(color: Color(0xFFB8C4D4), fontSize: 11.5, fontWeight: FontWeight.w600)),
-                  ],
+                  
+                                    ],
                 ),
               ),
               const Clock(),
@@ -1220,7 +1219,7 @@ class _PosPageState extends State<PosPage> {
   }
 
   // ======== باقي الشاشات ========
-  Widget _inventory() => Container(
+   Widget _inventory() => Container(
         color: kBg,
         child: ListView(
           padding: const EdgeInsets.all(12),
@@ -1228,66 +1227,111 @@ class _PosPageState extends State<PosPage> {
             Row(
               children: [
                 Text('المخزون (${products.length})',
-                    style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900, color: kDark)),
+                    style: const TextStyle(
+                        fontSize: 18, fontWeight: FontWeight.w900, color: kDark)),
                 const Spacer(),
                 ElevatedButton.icon(
                   onPressed: () => _addProductDialog(),
-                  icon: const Icon(Icons.add),
-                  label: const Text('إضافة صنف', style: TextStyle(fontWeight: FontWeight.bold)),
-                  style: ElevatedButton.styleFrom(backgroundColor: kGreen, foregroundColor: Colors.white),
+                  icon: const Icon(Icons.add, size: 20),
+                  label: const Text('إضافة صنف',
+                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: kGreen,
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size(0, 44),
+                  ),
                 ),
               ],
             ),
-            const SizedBox(height: 8),
-            Card(
-              elevation: 2,
-              child: ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: products.length,
-                separatorBuilder: (_, __) => const Divider(height: 1, thickness: 1, color: kBorder),
-                itemBuilder: (_, i) {
-                  final p = products[i];
-                  final st = p['s'] as int;
-                  return ListTile(
-                    dense: true,
-                    leading: CircleAvatar(
-                      backgroundColor: (st <= 5 ? kRed : kGreen).withOpacity(0.15),
-                      child: Icon(Icons.inventory_2, color: st <= 5 ? kRed : kGreenDark, size: 20),
-                    ),
-                    title: Text(p['n'].toString(),
-                        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5, color: kDark)),
-                    subtitle: Text('${p['cat']} | ${p['u']} | تكلفة: ${money(p['c'] as int)} ج.م',
-                        style: const TextStyle(fontSize: 12, color: kTextGrey)),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
+            const SizedBox(height: 10),
+            ...products.asMap().entries.map((entry) {
+              final i = entry.key;
+              final p = entry.value;
+              final st = p['s'] as int;
+              final low = st <= 5;
+              return Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                      color: low ? kRed.withOpacity(0.5) : kBorder, width: 1.2),
+                  boxShadow: [
+                    BoxShadow(
+                        color: Colors.black.withOpacity(0.05),
+                        blurRadius: 6,
+                        offset: const Offset(0, 2)),
+                  ],
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
                       children: [
-                        Text('مخزون: $st | ${money(p['p'] as int)} ج.م',
-                            style: TextStyle(
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: (low ? kRed : kGreen).withOpacity(0.12),
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(Icons.inventory_2,
+                              color: low ? kRed : kGreenDark, size: 20),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            p['n'].toString(),
+                            style: const TextStyle(
                                 fontWeight: FontWeight.w800,
-                                fontSize: 12.5,
-                                color: st <= 5 ? kRed : kDark)),
-                        IconButton(
-                            icon: const Icon(Icons.edit, color: kTeal),
-                            onPressed: () => _addProductDialog(i)),
-                        IconButton(
-                            icon: const Icon(Icons.delete_outline, color: kRed),
-                            onPressed: () async {
-                              setState(() => products.removeAt(i));
-                              try {
-                                await _save();
-                              } catch (_) {}
-                            }),
+                                fontSize: 15,
+                                color: kDark),
+                          ),
+                        ),
                       ],
                     ),
-                  );
-                },
-              ),
-            ),
+                    const SizedBox(height: 8),
+                    Text(
+                      '${p['cat']}  •  الوحدة: ${p['u']}  •  التكلفة: ${money(p['c'] as int)} ج.م',
+                      style: const TextStyle(fontSize: 13, color: kTextGrey),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          'المخزون: $st    |    السعر: ${money(p['p'] as int)} ج.م',
+                          style: TextStyle(
+                              fontWeight: FontWeight.w900,
+                              fontSize: 14,
+                              color: low ? kRed : kDark),
+                        ),
+                        Row(
+                          children: [
+                            IconButton(
+                              icon: const Icon(Icons.edit, color: kTeal, size: 22),
+                              onPressed: () => _addProductDialog(i),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.delete_outline, color: kRed, size: 22),
+                              onPressed: () async {
+                                setState(() => products.removeAt(i));
+                                try {
+                                  await _save();
+                                } catch (_) {}
+                              },
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            }),
           ],
         ),
       );
-
   Widget _clients() => Container(
         color: kBg,
         child: ListView(
