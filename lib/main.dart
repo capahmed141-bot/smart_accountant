@@ -2,10 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'printer_stub.dart' if (dart.library.html) 'printer_web.dart' as printer;
 
-// ======== الألوان الجديدة (زاهية وواضحة) ========
+// ======== الألوان ========
 const kDark = Color(0xFF111827);
 const kDark2 = Color(0xFF1F2937);
 const kGreen = Color(0xFF0CA678);
@@ -20,6 +21,7 @@ const kBg = Color(0xFFE9EEF5);
 const kBorder = Color(0xFFCBD5E1);
 const kTextGrey = Color(0xFF495057);
 const kKey = 'smart_pos_data_v8';
+const kSyncUrlKey = 'smart_pos_sync_url';
 
 String money(int v) {
   final s = v.abs().toString();
@@ -158,6 +160,12 @@ class _PosPageState extends State<PosPage> {
   String storePhone = '01206144675 - 01095941134';
   String storeAddr = 'الفاخورة سنديون قلوب القليوبيه';
 
+  // متغيرات المزامنة
+  String syncUrl = '';
+  Timer? _syncTimer;
+  bool _syncing = false;
+  String _lastSyncHash = '';
+
   List<Map<String, dynamic>> products = [
     {'n': 'بستلة GLC سوبر دايتون 3030 مط (14 لتر)', 'p': 600, 'c': 520, 's': 6, 'u': 'بستلة', 'cat': 'دهانات وبويات'},
     {'n': 'جالون GLC سوبر دايتون 3030 مط (3.5 لتر)', 'p': 185, 'c': 160, 's': 0, 'u': 'جالون', 'cat': 'دهانات وبويات'},
@@ -194,6 +202,7 @@ class _PosPageState extends State<PosPage> {
 
   @override
   void dispose() {
+    _syncTimer?.cancel();
     searchCtrl.dispose();
     super.dispose();
   }
@@ -202,6 +211,7 @@ class _PosPageState extends State<PosPage> {
     try {
       final p = await SharedPreferences.getInstance();
       await p.reload();
+      syncUrl = p.getString(kSyncUrlKey) ?? '';
       final raw = p.getString(kKey);
       if (raw != null && raw.isNotEmpty) {
         final d = jsonDecode(raw) as Map<String, dynamic>;
@@ -218,24 +228,85 @@ class _PosPageState extends State<PosPage> {
       }
     } catch (_) {}
     if (mounted) setState(() => loaded = true);
+    _startSync();
+  }
+
+  void _startSync() {
+    _syncTimer?.cancel();
+    if (syncUrl.trim().isEmpty) return;
+    _pullFromCloud();
+    _syncTimer = Timer.periodic(const Duration(seconds: 2), (_) => _pullFromCloud());
+  }
+
+  String _payloadJson() => jsonEncode({
+        'products': products,
+        'invoices': invoices,
+        'customers': customers,
+        'expenses': expenses,
+        'purchases': purchases,
+        'cash': cash,
+        'counter': counter,
+        'storeName': storeName,
+        'storePhone': storePhone,
+        'storeAddr': storeAddr,
+      });
+
+  String _cleanUrl() {
+    var u = syncUrl.trim();
+    if (u.endsWith('/')) u = u.substring(0, u.length - 1);
+    return u;
+  }
+
+  Future<void> _pullFromCloud() async {
+    if (syncUrl.trim().isEmpty || _syncing) return;
+    _syncing = true;
+    try {
+      final res = await http
+          .get(Uri.parse('${_cleanUrl()}/smart_pos_data.json'))
+          .timeout(const Duration(seconds: 3));
+      if (res.statusCode == 200 && res.body != 'null' && res.body.isNotEmpty) {
+        final d = jsonDecode(res.body) as Map<String, dynamic>;
+        final incomingHash = jsonEncode(d);
+        if (incomingHash != _lastSyncHash) {
+          _lastSyncHash = incomingHash;
+          products = List<Map<String, dynamic>>.from((d['products'] ?? []).map((e) => Map<String, dynamic>.from(e)));
+          invoices = List<Map<String, dynamic>>.from((d['invoices'] ?? []).map((e) => Map<String, dynamic>.from(e)));
+          customers = List<Map<String, dynamic>>.from((d['customers'] ?? customers).map((e) => Map<String, dynamic>.from(e)));
+          expenses = List<Map<String, dynamic>>.from((d['expenses'] ?? []).map((e) => Map<String, dynamic>.from(e)));
+          purchases = List<Map<String, dynamic>>.from((d['purchases'] ?? []).map((e) => Map<String, dynamic>.from(e)));
+          cash = (d['cash'] ?? cash) as int;
+          counter = (d['counter'] ?? counter) as int;
+          storeName = (d['storeName'] ?? storeName).toString();
+          storePhone = (d['storePhone'] ?? storePhone).toString();
+          storeAddr = (d['storeAddr'] ?? storeAddr).toString();
+          if (mounted) setState(() {});
+        }
+      }
+    } catch (_) {}
+    _syncing = false;
+  }
+
+  Future<void> _pushToCloud() async {
+    if (syncUrl.trim().isEmpty) return;
+    try {
+      final payload = _payloadJson();
+      _lastSyncHash = jsonEncode(jsonDecode(payload));
+      await http
+          .put(
+            Uri.parse('${_cleanUrl()}/smart_pos_data.json'),
+            headers: {'Content-Type': 'application/json'},
+            body: payload,
+          )
+          .timeout(const Duration(seconds: 4));
+    } catch (_) {}
   }
 
   Future<void> _save() async {
     final p = await SharedPreferences.getInstance();
-    final payload = jsonEncode({
-      'products': products,
-      'invoices': invoices,
-      'customers': customers,
-      'expenses': expenses,
-      'purchases': purchases,
-      'cash': cash,
-      'counter': counter,
-      'storeName': storeName,
-      'storePhone': storePhone,
-      'storeAddr': storeAddr,
-    });
+    final payload = _payloadJson();
     final ok = await p.setString(kKey, payload);
     if (!ok) throw Exception('فشل الحفظ');
+    await _pushToCloud();
     await p.reload();
     final check = p.getString(kKey);
     if (check == null || check.isEmpty) throw Exception('لم يتم تأكيد الحفظ');
@@ -305,7 +376,7 @@ class _PosPageState extends State<PosPage> {
     );
   }
 
-  // ======== الهيدر الجديد ========
+  // ======== الهيدر (مع طلب الملاحظة 5) ========
   Widget _header() {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -319,6 +390,7 @@ class _PosPageState extends State<PosPage> {
       child: Column(
         children: [
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Container(
                 padding: const EdgeInsets.all(6),
@@ -333,13 +405,42 @@ class _PosPageState extends State<PosPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(storeName,
-                        style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800)),
-                    const SizedBox(height: 2),
-                  
-                                    ],
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            storeName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: kGreen.withOpacity(0.25),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: kGreen.withOpacity(0.7)),
+                          ),
+                          child: Text(
+                            'الأصناف: ${products.length}',
+                            style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '$storeAddr • $storePhone',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Colors.white70, fontSize: 11, fontWeight: FontWeight.w600),
+                    ),
+                  ],
                 ),
               ),
+              const SizedBox(width: 8),
               const Clock(),
             ],
           ),
@@ -368,7 +469,12 @@ class _PosPageState extends State<PosPage> {
           ),
           child: Column(
             children: [
-              Text(t, style: const TextStyle(color: Colors.white70, fontSize: 11, fontWeight: FontWeight.w600)),
+              Text(
+                t,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white70, fontSize: 11, fontWeight: FontWeight.w600),
+              ),
               const SizedBox(height: 2),
               FittedBox(
                 child: Text(v, style: TextStyle(color: c, fontWeight: FontWeight.w900, fontSize: 14)),
@@ -480,77 +586,122 @@ class _PosPageState extends State<PosPage> {
         ),
       );
 
-  // ======== منطقة المنتجات ========
+  // ======== منطقة المنتجات (تم إصلاح البحث - الملاحظة 3) ========
   Widget _productsArea(double w, bool mobile) {
     final cols = w >= 1550 ? 7 : w >= 1300 ? 6 : w >= 1050 ? 5 : w >= 780 ? 4 : w >= 540 ? 3 : 2;
     final list = products
         .where((p) => (cat == 'الكل' || p['cat'] == cat) && (search.isEmpty || p['n'].toString().contains(search)))
         .toList();
+    final narrow = w < 560;
+
+    Widget searchField = TextField(
+      controller: searchCtrl,
+      style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: kDark),
+      textAlignVertical: TextAlignVertical.center,
+      decoration: InputDecoration(
+        hintText: 'ابحث عن صنف...',
+        hintStyle: const TextStyle(color: Color(0xFF94A3B8), fontSize: 13, fontWeight: FontWeight.w600),
+        prefixIcon: const Icon(Icons.search, color: kTeal, size: 22),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: kTeal, width: 1.4),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: kTeal, width: 1.4),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: kTeal, width: 2),
+        ),
+      ),
+      onChanged: (v) => setState(() => search = v.trim()),
+      onSubmitted: (v) {
+        final m = products.where((p) => p['n'].toString().contains(v.trim())).toList();
+        if (m.isNotEmpty) {
+          addToCart(m.first);
+          searchCtrl.clear();
+          setState(() => search = '');
+        } else {
+          snack('لم يتم العثور على صنف مطابق', err: true);
+        }
+      },
+    );
+
     return Container(
       color: kBg,
       child: Column(
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(8, 8, 8, 4),
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: searchCtrl,
-                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-                    decoration: InputDecoration(
-                      hintText: 'ابحث أو امسح باركود ثم اضغط Enter...',
-                      hintStyle: const TextStyle(color: Colors.grey, fontSize: 13),
-                      prefixIcon: const Icon(Icons.search, color: kTeal, size: 22),
-                      contentPadding: const EdgeInsets.symmetric(vertical: 0),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: kTeal, width: 1.4),
+            child: narrow
+                ? Column(
+                    children: [
+                      searchField,
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: ElevatedButton.icon(
+                              onPressed: () => _addProductDialog(),
+                              icon: const Icon(Icons.add, size: 18),
+                              label: const Text('إضافة صنف', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: kGreen,
+                                foregroundColor: Colors.white,
+                                minimumSize: const Size(0, 42),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: ElevatedButton.icon(
+                              onPressed: _prevInvoices,
+                              icon: const Icon(Icons.receipt_long, size: 18),
+                              label: const Text('الفواتير السابقة', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: kDark2,
+                                foregroundColor: Colors.white,
+                                minimumSize: const Size(0, 42),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: kTeal, width: 1.4),
+                    ],
+                  )
+                : Row(
+                    children: [
+                      Expanded(child: searchField),
+                      const SizedBox(width: 8),
+                      ElevatedButton.icon(
+                        onPressed: () => _addProductDialog(),
+                        icon: const Icon(Icons.add, size: 20),
+                        label: const Text('إضافة صنف', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: kGreen,
+                          foregroundColor: Colors.white,
+                          minimumSize: const Size(0, 46),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
                       ),
-                    ),
-                    onChanged: (v) => setState(() => search = v.trim()),
-                    onSubmitted: (v) {
-                      final m = products.where((p) => p['n'].toString().contains(v.trim())).toList();
-                      if (m.isNotEmpty) {
-                        addToCart(m.first);
-                        searchCtrl.clear();
-                        setState(() => search = '');
-                      } else {
-                        snack('لم يتم العثور على صنف مطابق', err: true);
-                      }
-                    },
+                      const SizedBox(width: 6),
+                      ElevatedButton.icon(
+                        onPressed: _prevInvoices,
+                        icon: const Icon(Icons.receipt_long, size: 20),
+                        label: const Text('الفواتير السابقة', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: kDark2,
+                          foregroundColor: Colors.white,
+                          minimumSize: const Size(0, 46),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                      ),
+                    ],
                   ),
-                ),
-                const SizedBox(width: 8),
-                ElevatedButton.icon(
-                  onPressed: () => _addProductDialog(),
-                  icon: const Icon(Icons.add, size: 20),
-                  label: const Text('إضافة صنف', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: kGreen,
-                    foregroundColor: Colors.white,
-                    minimumSize: const Size(0, 46),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                ElevatedButton.icon(
-                  onPressed: _prevInvoices,
-                  icon: const Icon(Icons.receipt_long, size: 20),
-                  label: const Text('الفواتير السابقة', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: kDark2,
-                    foregroundColor: Colors.white,
-                    minimumSize: const Size(0, 46),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                  ),
-                ),
-              ],
-            ),
           ),
           Container(
             height: 42,
@@ -579,7 +730,7 @@ class _PosPageState extends State<PosPage> {
                 crossAxisCount: cols,
                 crossAxisSpacing: 8,
                 mainAxisSpacing: 8,
-                childAspectRatio: 1.2,
+                childAspectRatio: 1.15,
               ),
               itemCount: list.length,
               itemBuilder: (c, i) => _productCard(list[i]),
@@ -590,7 +741,6 @@ class _PosPageState extends State<PosPage> {
     );
   }
 
-  // ======== كارت المنتج الجديد ========
   Widget _productCard(Map<String, dynamic> p) {
     final st = p['s'] as int;
     final low = st <= 5;
@@ -652,6 +802,7 @@ class _PosPageState extends State<PosPage> {
                 child: Text(
                   p['n'].toString(),
                   maxLines: 2,
+                  softWrap: true,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: kDark, height: 1.25),
                 ),
@@ -1030,7 +1181,8 @@ class _PosPageState extends State<PosPage> {
       ),
     );
   }
-
+  
+  // ======== الفواتير السابقة (تم إصلاح التقطيع - الملاحظة 2) ========
   void _prevInvoices() {
     showDialog(
       context: context,
@@ -1043,27 +1195,66 @@ class _PosPageState extends State<PosPage> {
           height: 400,
           child: invoices.isEmpty
               ? const Center(child: Text('لا توجد فواتير'))
-              : ListView.builder(
+              : ListView.separated(
                   itemCount: invoices.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1),
                   itemBuilder: (_, i) {
                     final inv = invoices[i];
-                    return ListTile(
-                      leading: const Icon(Icons.receipt_long, color: kTeal),
-                      title: Text('${inv['number']} - ${inv['customer']}',
-                          style: const TextStyle(fontWeight: FontWeight.bold)),
-                      subtitle: Text('${inv['date']} | ${inv['method']}'),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('${money(inv['total'] as int)} ج.م',
-                              style: const TextStyle(fontWeight: FontWeight.w900, color: kTeal)),
-                          IconButton(icon: const Icon(Icons.print, color: kDark), onPressed: () => _printInvoice(inv)),
+                          Row(
+                            children: [
+                              const Icon(Icons.receipt_long, color: kTeal, size: 20),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  '${inv['number']} - ${inv['customer']}',
+                                  softWrap: true,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14, color: kDark),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '${inv['date']}  •  ${inv['method']}',
+                            softWrap: true,
+                            style: const TextStyle(fontSize: 12, color: kTextGrey, fontWeight: FontWeight.w600),
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                '${money(inv['total'] as int)} ج.م',
+                                style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15, color: kTeal),
+                              ),
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(Icons.print, color: kDark),
+                                    onPressed: () => _printInvoice(inv),
+                                  ),
+                                  TextButton(
+                                    onPressed: () {
+                                      Navigator.pop(c);
+                                      _receiptModal(inv);
+                                    },
+                                    child: const Text('عرض', style: TextStyle(fontWeight: FontWeight.bold)),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
                         ],
                       ),
-                      onTap: () {
-                        Navigator.pop(c);
-                        _receiptModal(inv);
-                      },
                     );
                   },
                 ),
@@ -1218,8 +1409,8 @@ class _PosPageState extends State<PosPage> {
     snack(kIsWeb ? 'تم تجهيز الفاتورة للطباعة' : 'الطباعة متاحة على المتصفح/الكمبيوتر');
   }
 
-  // ======== باقي الشاشات ========
-   Widget _inventory() => Container(
+  // ======== شاشة المخزون والمنتجات (تم إصلاح التقطيع - الملاحظة 1) ========
+  Widget _inventory() => Container(
         color: kBg,
         child: ListView(
           padding: const EdgeInsets.all(12),
@@ -1227,14 +1418,12 @@ class _PosPageState extends State<PosPage> {
             Row(
               children: [
                 Text('المخزون (${products.length})',
-                    style: const TextStyle(
-                        fontSize: 18, fontWeight: FontWeight.w900, color: kDark)),
+                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: kDark)),
                 const Spacer(),
                 ElevatedButton.icon(
                   onPressed: () => _addProductDialog(),
                   icon: const Icon(Icons.add, size: 20),
-                  label: const Text('إضافة صنف',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                  label: const Text('إضافة صنف', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: kGreen,
                     foregroundColor: Colors.white,
@@ -1255,8 +1444,7 @@ class _PosPageState extends State<PosPage> {
                 decoration: BoxDecoration(
                   color: Colors.white,
                   borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                      color: low ? kRed.withOpacity(0.5) : kBorder, width: 1.2),
+                  border: Border.all(color: low ? kRed.withOpacity(0.5) : kBorder, width: 1.2),
                   boxShadow: [
                     BoxShadow(
                         color: Colors.black.withOpacity(0.05),
@@ -1268,6 +1456,7 @@ class _PosPageState extends State<PosPage> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Container(
                           padding: const EdgeInsets.all(8),
@@ -1275,44 +1464,65 @@ class _PosPageState extends State<PosPage> {
                             color: (low ? kRed : kGreen).withOpacity(0.12),
                             shape: BoxShape.circle,
                           ),
-                          child: Icon(Icons.inventory_2,
-                              color: low ? kRed : kGreenDark, size: 20),
+                          child: Icon(Icons.inventory_2, color: low ? kRed : kGreenDark, size: 20),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
-                          child: Text(
-                            p['n'].toString(),
-                            style: const TextStyle(
-                                fontWeight: FontWeight.w800,
-                                fontSize: 15,
-                                color: kDark),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                p['n'].toString(),
+                                softWrap: true,
+                                maxLines: 3,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 15,
+                                  color: kDark,
+                                  height: 1.3,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '${p['cat']}  •  الوحدة: ${p['u']}  •  التكلفة: ${money(p['c'] as int)} ج.م',
+                                softWrap: true,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 13, color: kTextGrey),
+                              ),
+                            ],
                           ),
                         ),
                       ],
                     ),
                     const SizedBox(height: 8),
-                    Text(
-                      '${p['cat']}  •  الوحدة: ${p['u']}  •  التكلفة: ${money(p['c'] as int)} ج.م',
-                      style: const TextStyle(fontSize: 13, color: kTextGrey),
-                    ),
-                    const SizedBox(height: 10),
+                    const Divider(height: 1, color: kBorder),
+                    const SizedBox(height: 6),
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Text(
-                          'المخزون: $st    |    السعر: ${money(p['p'] as int)} ج.م',
-                          style: TextStyle(
+                        Expanded(
+                          child: Text(
+                            'المخزون: $st    |    السعر: ${money(p['p'] as int)} ج.م',
+                            softWrap: true,
+                            style: TextStyle(
                               fontWeight: FontWeight.w900,
                               fontSize: 14,
-                              color: low ? kRed : kDark),
+                              color: low ? kRed : kDark,
+                            ),
+                          ),
                         ),
                         Row(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
                             IconButton(
+                              visualDensity: VisualDensity.compact,
                               icon: const Icon(Icons.edit, color: kTeal, size: 22),
                               onPressed: () => _addProductDialog(i),
                             ),
                             IconButton(
+                              visualDensity: VisualDensity.compact,
                               icon: const Icon(Icons.delete_outline, color: kRed, size: 22),
                               onPressed: () async {
                                 setState(() => products.removeAt(i));
@@ -1332,6 +1542,7 @@ class _PosPageState extends State<PosPage> {
           ],
         ),
       );
+
   Widget _clients() => Container(
         color: kBg,
         child: ListView(
@@ -1353,9 +1564,156 @@ class _PosPageState extends State<PosPage> {
         ),
       );
 
-  Widget _purchases() => const Center(
-        child: Text('المشتريات (جاهزة للتوسعة لاحقاً)', style: TextStyle(color: kTextGrey, fontWeight: FontWeight.bold)),
-      );
+  // ======== الموردين والمشتريات (تم تفعيلها - الملاحظة 4) ========
+  Widget _purchases() {
+    return Container(
+      color: kBg,
+      child: ListView(
+        padding: const EdgeInsets.all(12),
+        children: [
+          Row(
+            children: [
+              const Text('الموردين والمشتريات',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: kDark)),
+              const Spacer(),
+              ElevatedButton.icon(
+                onPressed: _addPurchaseDialog,
+                icon: const Icon(Icons.add, size: 20),
+                label: const Text('شراء / إضافة بضاعة', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: kGreen,
+                  foregroundColor: Colors.white,
+                  minimumSize: const Size(0, 44),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (purchases.isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(top: 80),
+              child: Center(
+                child: Text('لا توجد مشتريات مسجلة بعد',
+                    style: TextStyle(color: kTextGrey, fontWeight: FontWeight.bold, fontSize: 15)),
+              ),
+            )
+          else
+            ...purchases.map((pur) => Card(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  child: ListTile(
+                    leading: const CircleAvatar(
+                      backgroundColor: Color(0xFFE0F2FE),
+                      child: Icon(Icons.local_shipping, color: kTeal),
+                    ),
+                    title: Text(pur['product'].toString(),
+                        softWrap: true,
+                        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                    subtitle: Text(
+                      'المورد: ${pur['supplier']}  •  الكمية: ${pur['qty']}  •  ${pur['date']}',
+                      softWrap: true,
+                      style: const TextStyle(fontSize: 12.5, color: kTextGrey),
+                    ),
+                    trailing: Text('${money(pur['total'] as int)} ج.م',
+                        style: const TextStyle(fontWeight: FontWeight.w900, color: kRed, fontSize: 14)),
+                  ),
+                )),
+        ],
+      ),
+    );
+  }
+
+  void _addPurchaseDialog() {
+    final sup = TextEditingController();
+    final qty = TextEditingController(text: '1');
+    final unitCost = TextEditingController();
+    String selectedProduct = products.isNotEmpty ? products.first['n'].toString() : '';
+
+    showDialog(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setD) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          title: const Text('إضافة مشتريات / بضاعة جديدة', style: TextStyle(fontWeight: FontWeight.w900)),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: sup,
+                  decoration: const InputDecoration(labelText: 'اسم المورد'),
+                ),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<String>(
+                  value: selectedProduct,
+                  decoration: const InputDecoration(labelText: 'اختر الصنف المشترى'),
+                  items: products
+                      .map((p) => DropdownMenuItem(
+                            value: p['n'].toString(),
+                            child: Text(p['n'].toString(), overflow: TextOverflow.ellipsis),
+                          ))
+                      .toList(),
+                  onChanged: (v) => setD(() => selectedProduct = v!),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: qty,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: 'الكمية المشتراة'),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: unitCost,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: 'سعر التكلفة للوحدة'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c), child: const Text('إلغاء')),
+            ElevatedButton(
+              onPressed: () async {
+                final supplier = sup.text.trim().isEmpty ? 'مورد عام' : sup.text.trim();
+                final q = parseIntSmart(qty.text) ?? 1;
+                final cost = parseIntSmart(unitCost.text) ?? 0;
+                if (q <= 0) return snack('أدخل كمية صحيحة', err: true);
+                final total = q * cost;
+                final nowStr = DateTime.now().toString().substring(0, 16);
+
+                setState(() {
+                  purchases.insert(0, {
+                    'supplier': supplier,
+                    'product': selectedProduct,
+                    'qty': q,
+                    'unitCost': cost,
+                    'total': total,
+                    'date': nowStr,
+                  });
+                  final idx = products.indexWhere((e) => e['n'].toString() == selectedProduct);
+                  if (idx >= 0) {
+                    products[idx]['s'] = (products[idx]['s'] as int) + q;
+                    if (cost > 0) products[idx]['c'] = cost;
+                  }
+                  if (total > 0) {
+                    cash = (cash - total).clamp(0, 999999999);
+                  }
+                });
+                try {
+                  await _save();
+                } catch (_) {}
+                if (mounted) {
+                  Navigator.pop(c);
+                  snack('تم تسجيل المشتريات وتحديث المخزون');
+                }
+              },
+              style: ElevatedButton.styleFrom(backgroundColor: kGreen),
+              child: const Text('حفظ المشتريات', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   Widget _expenses() => Container(
         color: kBg,
@@ -1457,12 +1815,13 @@ class _PosPageState extends State<PosPage> {
     final n = TextEditingController(text: storeName);
     final ph = TextEditingController(text: storePhone);
     final ad = TextEditingController(text: storeAddr);
+    final su = TextEditingController(text: syncUrl);
     return Container(
       color: kBg,
       child: ListView(
         padding: const EdgeInsets.all(12),
         children: [
-          const Text('إعدادات المحل', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: kDark)),
+          const Text('إعدادات المحل والمزامنة', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: kDark)),
           const SizedBox(height: 10),
           TextField(controller: n, decoration: const InputDecoration(labelText: 'اسم المحل')),
           const SizedBox(height: 8),
@@ -1470,17 +1829,34 @@ class _PosPageState extends State<PosPage> {
           const SizedBox(height: 8),
           TextField(controller: ad, decoration: const InputDecoration(labelText: 'العنوان')),
           const SizedBox(height: 14),
+          const Text('المزامنة اللحظية بين الأجهزة (Firebase Realtime DB URL):',
+              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: kDark)),
+          const SizedBox(height: 6),
+          TextField(
+            controller: su,
+            textDirection: TextDirection.ltr,
+            decoration: const InputDecoration(
+              hintText: 'https://your-project.firebaseio.com',
+              helperText: 'ضع نفس الرابط على موبايل صاحب المحل والمحاسب',
+              helperMaxLines: 2,
+            ),
+          ),
+          const SizedBox(height: 14),
           ElevatedButton.icon(
             onPressed: () async {
               setState(() {
                 storeName = n.text.trim();
                 storePhone = ph.text.trim();
                 storeAddr = ad.text.trim();
+                syncUrl = su.text.trim();
               });
+              final pref = await SharedPreferences.getInstance();
+              await pref.setString(kSyncUrlKey, syncUrl);
               try {
                 await _save();
               } catch (_) {}
-              snack('تم حفظ الإعدادات');
+              _startSync();
+              snack('تم حفظ الإعدادات وتفعيل المزامنة');
             },
             icon: const Icon(Icons.save),
             label: const Text('حفظ الإعدادات', style: TextStyle(fontWeight: FontWeight.bold)),
